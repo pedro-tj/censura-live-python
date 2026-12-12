@@ -74,7 +74,7 @@ class Censor:
 
         with sd.RawInputStream(samplerate=SAMPLE_RATE, blocksize=BLOCKSIZE,
                                dtype="int16", channels=1, callback=self._callback), \
-             sd.OutputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16") as saida:
+             sd.RawOutputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16") as saida:
             while self.rodando:
                 try:
                     bloco = self._fila.get(timeout=0.1)
