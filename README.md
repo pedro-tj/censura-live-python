@@ -8,7 +8,10 @@ Criado e testado no ambiente **BigLinux**.
 
 ## 🚀 Funcionalidades
 * **100% Offline:** Utiliza o Vosk para reconhecimento de fala localmente, sem envio de dados para nuvens ou APIs pagas.
-* **Baixa Latência:** Processamento rápido em blocos de áudio.
+* **Buffer de atraso de 1,5s:** o áudio é segurado antes de chegar ao OBS, então a
+  censura (bipe ou silêncio) acontece ANTES de o palavrão sair no ar.
+* **Detecção parcial:** o Vosk ouve enquanto você ainda fala, sem esperar a frase fechar.
+* **Janelinha simples:** ligar/desligar, escolher bipe ou silêncio e ver o que foi censurado.
 * **Filtro Customizável:** Lista simples em Python para adicionar os termos indesejados.
 * **Compatível com Linux:** Ideal para uso com PipeWire/PulseAudio e OBS Studio.
 
@@ -30,7 +33,7 @@ sudo pacman -S python python-pip portaudio
 Instale os pacotes necessários via pip:
 
 ```bash
-pip install pyaudio numpy vosk
+pip install -r requirements.txt
 
 ```
 
@@ -44,14 +47,11 @@ pip install pyaudio numpy vosk
 
 ## ⚙️ Como Usar
 
-1. Abra o arquivo `censura_live.py` e edite a lista de palavras proibidas conforme sua necessidade:
-```python
-PALAVRAS_PROIBIDAS = ["palavrao1", "palavrao2", "xingamento"]
-
-```
+1. Edite o arquivo `palavras.txt` (uma palavra por linha, sem mexer no código).
+   A comparação ignora maiúsculas e acentos.
 
 
-2. Execute o script pelo terminal:
+2. Execute o script pelo terminal (abre a janelinha de ligar/desligar; `--sem-gui` roda só no terminal):
 ```bash
 python censura_live.py
 

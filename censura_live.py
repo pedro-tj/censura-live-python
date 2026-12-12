@@ -1,75 +1,200 @@
+"""Censura de áudio em tempo real para lives.
+
+Ouve o microfone, transcreve offline com Vosk (resultado parcial, enquanto
+você ainda fala) e entrega o áudio atrasado por um buffer — assim, quando
+uma palavra da lista (palavras.txt) é detectada, dá tempo de silenciar ou
+bipar o trecho ANTES de ele sair no OBS.
+
+Uso:
+    python censura_live.py            # abre a janelinha
+    python censura_live.py --sem-gui  # só terminal
+
+No OBS, aponte a entrada de áudio para a saída virtual que recebe este
+programa (PipeWire/QpwGraph ou PulseAudio).
+"""
+from __future__ import annotations
+
+import argparse
 import json
 import queue
 import sys
+import threading
+import time
+from pathlib import Path
+
 import numpy as np
-import sounddevice as sd
-from vosk import Model, KaldiRecognizer
 
-# Configurações de Áudio
-SAMPLE_RATE = 16000  # Taxa de amostragem ideal para o Vosk
-BLOCKSIZE = 8000     # Tamanho do bloco de áudio processado
+from censura import BufferAtraso, Detector, carregar_palavras
 
-# Lista de palavras proibidas (adicione o que quiser em letras minúsculas)
-PALAVRAS_PROIBIDAS = ["palavrao1", "palavrao2", "xingamento"]
+SAMPLE_RATE = 16000
+BLOCKSIZE = 2000          # 125 ms por bloco: parcial rápido, atraso fino
+ATRASO = 1.5              # segundos de buffer antes de entregar ao OBS
+AQUI = Path(__file__).parent
 
-# Fila para gerenciar os blocos de áudio
-q = queue.Queue()
 
-def callback(indata, frames, time, status):
-    """Esta função é chamada a cada novo bloco de áudio capturado do microfone."""
-    if status:
-        print(status, file=sys.stderr)
-    q.put(bytes(indata))
+class Censor:
+    """Motor: microfone -> Vosk (parcial) -> buffer de atraso -> saída."""
+
+    def __init__(self, ao_censurar=None, ao_transcrever=None):
+        self.detector = Detector(carregar_palavras(AQUI / "palavras.txt"))
+        self.buffer = BufferAtraso(ATRASO)
+        self.ao_censurar = ao_censurar or (lambda palavra: None)
+        self.ao_transcrever = ao_transcrever or (lambda texto: None)
+        self.modo = "bipe"          # "bipe" ou "silencio"
+        self.rodando = False
+        self._fila: queue.Queue[bytes] = queue.Queue()
+        self._ja_censuradas: set[str] = set()   # evita bipar a mesma palavra do parcial várias vezes
+
+    # -- áudio ------------------------------------------------------------
+    def _callback(self, indata, frames, tempo, status):
+        if status:
+            print(status, file=sys.stderr)
+        self._fila.put(bytes(indata))
+
+    def _bipe(self, nbytes: int) -> bytes:
+        amostras = nbytes // 2
+        t = np.arange(amostras) / SAMPLE_RATE
+        return (np.sin(2 * np.pi * 1000 * t) * 12000).astype(np.int16).tobytes()
+
+    # -- laço principal ----------------------------------------------------
+    def rodar(self):
+        import sounddevice as sd
+        from vosk import KaldiRecognizer, Model
+
+        modelo = AQUI / "model"
+        if not modelo.exists():
+            raise SystemExit(
+                "Modelo do Vosk não encontrado. Baixe o vosk-model-small-pt-br "
+                "de https://alphacephei.com/vosk/models e extraia como 'model' "
+                "na pasta do projeto."
+            )
+        rec = KaldiRecognizer(Model(str(modelo)), SAMPLE_RATE)
+        rec.SetWords(True)
+        self.rodando = True
+
+        with sd.RawInputStream(samplerate=SAMPLE_RATE, blocksize=BLOCKSIZE,
+                               dtype="int16", channels=1, callback=self._callback), \
+             sd.OutputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16") as saida:
+            while self.rodando:
+                try:
+                    bloco = self._fila.get(timeout=0.1)
+                except queue.Empty:
+                    bloco = None
+                agora = time.monotonic()
+                if bloco is not None:
+                    self.buffer.empurrar(agora, bloco)
+                    self._ouvir(rec, bloco, agora)
+                for audio, censurar in self.buffer.retirar(agora):
+                    if censurar:
+                        audio = self._bipe(len(audio)) if self.modo == "bipe" else b"\x00" * len(audio)
+                    saida.write(audio)
+
+    def _ouvir(self, rec, bloco: bytes, agora: float):
+        if rec.AcceptWaveform(bloco):
+            texto = json.loads(rec.Result()).get("text", "")
+            self._ja_censuradas.clear()
+            if texto:
+                self.ao_transcrever(texto)
+                self._verificar(texto, agora)
+        else:
+            parcial = json.loads(rec.PartialResult()).get("partial", "")
+            if parcial:
+                self._verificar(parcial, agora)
+
+    def _verificar(self, texto: str, agora: float):
+        for palavra in self.detector.procurar(texto):
+            if palavra in self._ja_censuradas:
+                continue
+            self._ja_censuradas.add(palavra)
+            self.buffer.censurar(agora)
+            self.ao_censurar(palavra)
+
+    def parar(self):
+        self.rodando = False
+
+
+# --------------------------------------------------------------------------
+# Janelinha (tkinter, já vem com o Python)
+# --------------------------------------------------------------------------
+def janela():
+    import tkinter as tk
+    from tkinter import scrolledtext, ttk
+
+    raiz = tk.Tk()
+    raiz.title("Censura Live")
+    raiz.geometry("420x480")
+
+    estado = tk.Label(raiz, text="Desligado", font=("", 14, "bold"))
+    estado.pack(pady=10)
+
+    registro = scrolledtext.ScrolledText(raiz, height=16, state="disabled")
+    registro.pack(fill="both", expand=True, padx=10)
+
+    def escrever(linha: str):
+        def _():
+            registro.configure(state="normal")
+            registro.insert("end", linha + "\n")
+            registro.see("end")
+            registro.configure(state="disabled")
+        raiz.after(0, _)
+
+    censor = Censor(
+        ao_censurar=lambda p: escrever(f"⚠️ CENSURADO: {p}"),
+        ao_transcrever=lambda t: escrever(f"Você disse: {t}"),
+    )
+    fio: threading.Thread | None = None
+
+    def ligar_desligar():
+        nonlocal fio
+        if censor.rodando:
+            censor.parar()
+            estado.configure(text="Desligado")
+            botao.configure(text="Ligar censura")
+        else:
+            fio = threading.Thread(target=_rodar, daemon=True)
+            fio.start()
+            estado.configure(text=f"Ligado — atraso de {ATRASO:.1f}s")
+            botao.configure(text="Desligar")
+
+    def _rodar():
+        try:
+            censor.rodar()
+        except SystemExit as e:
+            escrever(str(e))
+            raiz.after(0, lambda: estado.configure(text="Desligado"))
+        except Exception as e:  # microfone/modelo
+            escrever(f"Erro: {e}")
+            raiz.after(0, lambda: estado.configure(text="Desligado"))
+
+    botao = ttk.Button(raiz, text="Ligar censura", command=ligar_desligar)
+    botao.pack(pady=8)
+
+    modo = tk.StringVar(value="bipe")
+    for valor, rotulo in (("bipe", "Bipe"), ("silencio", "Silêncio")):
+        ttk.Radiobutton(raiz, text=rotulo, value=valor, variable=modo,
+                        command=lambda: setattr(censor, "modo", modo.get())).pack()
+
+    tk.Label(raiz, text=f"{len(censor.detector.palavras)} palavras em palavras.txt").pack(pady=6)
+    raiz.mainloop()
+
 
 def main():
-    # Caminho para o modelo Vosk descompactado
-    model_path = "model" 
-    
-    print("Carregando o modelo de IA... Aguarde.")
-    model = Model(model_path)
-    rec = KaldiRecognizer(model, SAMPLE_RATE)
-    rec.SetWords(True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sem-gui", action="store_true", help="rodar só no terminal")
+    args = parser.parse_args()
+    if args.sem_gui:
+        censor = Censor(
+            ao_censurar=lambda p: print(f"⚠️ [CENSURADO] {p}"),
+            ao_transcrever=lambda t: print(f"Você disse: {t}"),
+        )
+        print(f"🎙️ Censura ativa ({len(censor.detector.palavras)} palavras, atraso {ATRASO}s). Ctrl+C para sair.")
+        try:
+            censor.rodar()
+        except KeyboardInterrupt:
+            print("\nEncerrando.")
+    else:
+        janela()
 
-    print("🎙️ Sistema de censura ativado! Ouvindo o microfone...")
-
-    # Abre o fluxo de entrada do microfone e saída para o sistema/virtual audio cable
-    with sd.RawInputStream(samplerate=SAMPLE_RATE, blocksize=BLOCKSIZE, dtype='int16',
-                           channels=1, callback=callback):
-        
-        with sd.OutputStream(samplerate=SAMPLE_RATE, channels=1, dtype='int16') as out:
-            while True:
-                data = q.get()
-                
-                # Se reconhecer fala no bloco de áudio
-                if rec.AcceptWaveform(data):
-                    resultado = json.loads(rec.Result())
-                    texto = resultado.get("text", "")
-                    
-                    if texto:
-                        print(falta_imprimir := f"Você disse: {texto}")
-                        
-                        # Verifica se alguma palavra proibida está no texto transcrito
-                        censurado = False
-                        for palavra in PALAVRAS_PROIBIDAS:
-                            if palavra in texto:
-                                censurado = True
-                                break
-                        
-                        # Se achou palavrão, podemos agir (ex: tocar som de bipe ou silenciar)
-                        if censurado:
-                            print("⚠️ [CENSURADO] Palavra proibida detectada!")
-                            # Aqui você pode enviar um sinal de mudo ou gerar o bipe
-                            # Gerando um bipe simples de 1 segundo para saída:
-                            t = np.linspace(0, 1, SAMPLE_RATE, endpoint=False)
-                            beep = (np.sin(2 * np.pi * 1000 * t) * 32767).astype(np.int16)
-                            out.write(beep.tobytes())
-                            continue
-
-                # Passa o áudio original adiante se estiver limpo
-                out.write(data)
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print("\nEncerrando o sistema de censura.")
+    main()
