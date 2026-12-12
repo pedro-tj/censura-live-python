@@ -73,8 +73,14 @@ class Censor:
                 "de https://alphacephei.com/vosk/models e extraia como 'model' "
                 "na pasta do projeto."
             )
-        rec = KaldiRecognizer(Model(str(modelo)), SAMPLE_RATE)
+        modelo_vosk = Model(str(modelo))
+        rec = KaldiRecognizer(modelo_vosk, SAMPLE_RATE)
         rec.SetWords(True)
+        # Segundo reconhecedor, só com as palavras proibidas na gramática:
+        # ele não precisa entender a frase, só escutar essas palavras —
+        # detecta mais rápido e escapa menos que o reconhecedor geral.
+        gramatica = json.dumps(self.detector.palavras + ["[unk]"])
+        rec_censura = KaldiRecognizer(modelo_vosk, SAMPLE_RATE, gramatica)
         self.rodando = True
 
         with sd.RawInputStream(samplerate=SAMPLE_RATE, blocksize=BLOCKSIZE,
@@ -88,13 +94,13 @@ class Censor:
                 agora = time.monotonic()
                 if bloco is not None:
                     self.buffer.empurrar(agora, bloco)
-                    self._ouvir(rec, bloco, agora)
+                    self._ouvir(rec, rec_censura, bloco, agora)
                 for audio, censurar in self.buffer.retirar(agora):
                     if censurar:
                         audio = self._bipe(len(audio)) if self.modo == "bipe" else b"\x00" * len(audio)
                     saida.write(audio)
 
-    def _ouvir(self, rec, bloco: bytes, agora: float):
+    def _ouvir(self, rec, rec_censura, bloco: bytes, agora: float):
         if rec.AcceptWaveform(bloco):
             texto = json.loads(rec.Result()).get("text", "")
             self._ja_censuradas.clear()
@@ -105,6 +111,13 @@ class Censor:
             parcial = json.loads(rec.PartialResult()).get("partial", "")
             if parcial:
                 self._verificar(parcial, agora)
+        # o reconhecedor de censura ouve o mesmo bloco, em paralelo
+        if rec_censura.AcceptWaveform(bloco):
+            texto = json.loads(rec_censura.Result()).get("text", "")
+        else:
+            texto = json.loads(rec_censura.PartialResult()).get("partial", "")
+        if texto:
+            self._verificar(texto, agora)
 
     def _verificar(self, texto: str, agora: float):
         for palavra in self.detector.procurar(texto):
