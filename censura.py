@@ -59,7 +59,7 @@ class BufferAtraso:
     def empurrar(self, instante: float, bloco: bytes) -> None:
         self._fila.append((instante, bloco))
 
-    def censurar(self, instante: float, duracao: float = 0.9, antes: float = 0.35) -> None:
+    def censurar(self, instante: float, duracao: float = 0.75, antes: float = 0.5) -> None:
         """Silencia o trecho ao redor do instante em que a palavra foi ouvida."""
         self._janelas.append((instante - antes, instante - antes + duracao))
 

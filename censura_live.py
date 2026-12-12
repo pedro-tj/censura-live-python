@@ -28,7 +28,7 @@ from censura import BufferAtraso, Detector, carregar_palavras
 
 SAMPLE_RATE = 16000
 BLOCKSIZE = 2000          # 125 ms por bloco: parcial rápido, atraso fino
-ATRASO = 1.5              # segundos de buffer antes de entregar ao OBS
+ATRASO = 0.9              # segundos de buffer antes de entregar ao OBS
 AQUI = Path(__file__).parent
 
 
@@ -54,7 +54,12 @@ class Censor:
     def _bipe(self, nbytes: int) -> bytes:
         amostras = nbytes // 2
         t = np.arange(amostras) / SAMPLE_RATE
-        return (np.sin(2 * np.pi * 1000 * t) * 12000).astype(np.int16).tobytes()
+        onda = np.sin(2 * np.pi * 800 * t) * 6000
+        fade = min(amostras // 4, 400)
+        if fade:
+            onda[:fade] *= np.linspace(0, 1, fade)
+            onda[-fade:] *= np.linspace(1, 0, fade)
+        return onda.astype(np.int16).tobytes()
 
     # -- laço principal ----------------------------------------------------
     def rodar(self):
@@ -73,8 +78,8 @@ class Censor:
         self.rodando = True
 
         with sd.RawInputStream(samplerate=SAMPLE_RATE, blocksize=BLOCKSIZE,
-                               dtype="int16", channels=1, callback=self._callback), \
-             sd.RawOutputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16") as saida:
+                               dtype="int16", channels=1, latency="low", callback=self._callback), \
+             sd.RawOutputStream(samplerate=SAMPLE_RATE, blocksize=BLOCKSIZE, channels=1, dtype="int16", latency="low") as saida:
             while self.rodando:
                 try:
                     bloco = self._fila.get(timeout=0.1)
